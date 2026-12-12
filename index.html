@@ -524,6 +524,7 @@
                 pzHint: "点击列表或零极点图可选中对象；拖动图中对象可修改位置。",
                 contribution: (l) => `展示选中对象贡献 (${l})`,
                 clStable: "闭环稳定", clUnstable: "闭环不稳定",
+                nyquistCritical: "到达或接近奈奎斯特临界点", nyquistUnresolved: "(环绕数未能确定)",
                 unreliable: "判据不可靠",
                 improperLabel: "(非真有理)", freqGainHigh: "(频率范围/增益过高)",
                 magWord: "幅度", slopeWord: "斜率", phaseWord: "相位",
@@ -605,6 +606,7 @@
                 pzHint: "Click list or PZ map to select; drag objects to move.",
                 contribution: (l) => `Showing contribution (${l})`,
                 clStable: "CL Stable", clUnstable: "CL Unstable",
+                nyquistCritical: "On/near Nyquist critical point", nyquistUnresolved: "(winding unresolved)",
                 unreliable: "Criterion unreliable",
                 improperLabel: "(improper TF)", freqGainHigh: "(freq range/gain too high)",
                 magWord: "Mag", slopeWord: "Slope", phaseWord: "Phase",
@@ -1903,10 +1905,73 @@
             return Math.round(total / (2 * Math.PI));
         }
 
+        // Refine the counting contour independently of the plotting resolution.
+        // For |w-mid| <= half, each numerator factor's relative change is at
+        // most half/d, and each inverse pole factor's at most half/(d-half),
+        // where d is its distance from j*mid. Expanding the product bounds
+        // |L(jw)-L(j*mid)|. A disk missing -1 makes its chord safe for winding.
+        function nyquistRefiner() {
+            const tol = 1e-10;
+            const zeros = allRoots(state.zeros);
+            const poles = allRoots(state.poles);
+            const k = gainK();
+            const result = { critical: false, unresolved: false, append };
+            let remaining = 4096;
+            const distance = (p) => Math.hypot(1 + p.x, p.y);
+
+            function append(a, b, out, depth = 0) {
+                if (Math.min(distance(a), distance(b)) <= tol) result.critical = true;
+                if (result.critical || result.unresolved) return;
+                const half = (b.w - a.w) / 2;
+                const mid = a.w + half;
+                if (!(a.w < mid && mid < b.w) || depth === 40 || remaining-- <= 0) {
+                    result.unresolved = true;
+                    return;
+                }
+                const h = hAt(mid, state.zeros, state.poles, k);
+                const p = { w: mid, x: h.re, y: h.im };
+                if (!Number.isFinite(distance(p))) {
+                    result.unresolved = true;
+                    return;
+                }
+                if (distance(p) <= tol) {
+                    result.critical = true;
+                    return;
+                }
+                let logGrowth = 0;
+                let logMagnitude = Math.log(Math.abs(k));
+                for (const r of poles) {
+                    const d = Math.hypot(r.re, mid - r.im);
+                    if (d <= half) {
+                        logMagnitude = logGrowth = Infinity;
+                        break;
+                    }
+                    logGrowth += Math.log1p(half / (d - half));
+                    logMagnitude -= Math.log(d - half);
+                }
+                for (const r of zeros) {
+                    const d = Math.hypot(r.re, mid - r.im);
+                    logGrowth += Math.log1p(half / d);
+                    logMagnitude += Math.log(d + half);
+                }
+                const radius = Math.hypot(p.x, p.y) * Math.expm1(logGrowth);
+                // The magnitude bound also covers a numerator factor zero at mid,
+                // where the relative bound is undefined.
+                if (Math.max(distance(a), distance(b), distance(p)) < Infinity &&
+                    (Math.exp(logMagnitude) < 1 - tol ||
+                     distance(p) > Math.max(radius, Math.hypot(a.x - p.x, a.y - p.y),
+                         Math.hypot(b.x - p.x, b.y - p.y)) + tol)) return;
+                append(a, p, out, depth + 1);
+                out.push({ x: p.x, y: p.y });
+                append(p, b, out, depth + 1);
+            }
+            return result;
+        }
+
         // 构造含 jω 轴极点右半平面缩进的闭合奈奎斯特围线（复平面 {x:re,y:im}）。
         // 每个 jω 极点处插入大半径圆弧（顺时针扫 m·π），使该极点被排除在围线之外，
         // 从而 -1 的环绕数（及 Z=N+P 判据）对积分器/纯虚极点也成立。
-        function nyquistIndentedContour(points) {
+        function nyquistIndentedContour(points, refiner) {
             if (points.length < 2) return [];
             const axis = allRoots(state.poles).filter((r) => Math.abs(r.re) <= EPS);
             const mOrigin = axis.filter((r) => Math.abs(r.im) <= EPS).length;
@@ -1917,7 +1982,7 @@
             });
             posPoles.sort((a, b) => a.w0 - b.w0);
             const Mmax = points.reduce((mx, p) => Math.max(mx, Math.hypot(p.re, p.im)), 1);
-            const Lc = (w) => { const h = hAt(w); return { x: h.re, y: h.im }; };
+            const Lc = (w) => { const h = hAt(w); return { w, x: h.re, y: h.im }; };
             const pushArc = (arr, R, a0, m) => {
                 const steps = Math.max(8, Math.ceil(m * 16));
                 for (let s = 1; s <= steps; s++) {
@@ -1927,8 +1992,24 @@
             };
             const Ppos = [];
             let pp = 0;
+            if (refiner && mOrigin === 0) {
+                // The first log-sweep sample is not DC. Include the true endpoint
+                // rather than closing the mirrored curve across a possibly wrong side of -1.
+                const dc = Lc(0);
+                if (Number.isFinite(dc.x) && Math.abs(dc.y) <= EPS) {
+                    points = [{ w: 0, re: dc.x, im: dc.y }, ...points];
+                } else {
+                    refiner.unresolved = true;
+                }
+            }
             for (let i = 0; i < points.length; i++) {
-                Ppos.push({ x: points[i].re, y: points[i].im });
+                const a = { w: points[i].w, x: points[i].re, y: points[i].im };
+                Ppos.push(a);
+                if (i + 1 >= points.length) continue;
+                const next = points[i + 1];
+                if (refiner && !(pp < posPoles.length && a.w < posPoles[pp].w0 && next.w >= posPoles[pp].w0)) {
+                    refiner.append(a, { w: next.w, x: next.re, y: next.im }, Ppos);
+                }
                 while (pp < posPoles.length && i + 1 < points.length
                        && points[i].w < posPoles[pp].w0 && points[i + 1].w >= posPoles[pp].w0) {
                     const w0 = posPoles[pp].w0, m = posPoles[pp].m;
@@ -2103,7 +2184,13 @@
 
             // 闭合围线（复平面，含 jω 轴极点的右半平面缩进弧）：用于内部填充与 -1 环绕判定
             let nyqWinding = 0;
-            const windC = nyquistIndentedContour(points);
+            const poleRoots = allRoots(state.poles);
+            const zeroRoots = allRoots(state.zeros);
+            const improper = zeroRoots.length > poleRoots.length;
+            const refiner = nyquistRefiner();
+            const canRefine = !improper && !ny.truncated && points.length >= 2;
+            const windC = nyquistIndentedContour(points, canRefine ? refiner : null);
+            const reliable = canRefine && !refiner.critical && !refiner.unresolved;
             if (windC.length >= 3) {
                 if (state.nyquist.fill) {
                     const fillD = windC.map((p, i) => {
@@ -2121,7 +2208,7 @@
                         "clip-path": `url(#${clipId})`
                     }));
                 }
-                nyqWinding = polygonWinding(windC, -1, 0);
+                if (reliable) nyqWinding = polygonWinding(windC, -1, 0);
             }
 
             if (negPath.length) {
@@ -2158,18 +2245,18 @@
 
             // 右上角：Nyquist 判据 Z = N + P（H 视为单位负反馈开环回路增益 L）
             const Ncw = -nyqWinding;                                  // 顺时针为正，符合 Nyquist 约定
-            const poleRoots = allRoots(state.poles);
-            const zeroRoots = allRoots(state.zeros);
             const P = poleRoots.filter((r) => r.re > EPS).length;     // 开环右半平面极点
             const Z = Ncw + P;                                        // 闭环右半平面极点
-            const improper = zeroRoots.length > poleRoots.length;
-            const reliable = !improper && !ny.truncated;
-            const readoutLines = [{ text: `N=${Ncw}  P=${P}  Z=${Z}`, color: "#475569" }];
+            const readoutLines = [];
             if (reliable) {
+                readoutLines.push({ text: `N=${Ncw}  P=${P}  Z=${Z}`, color: "#475569" });
                 readoutLines.push({ text: Z === 0 ? t("clStable") : t("clUnstable"), color: Z === 0 ? "#16a34a" : "#dc2626", bold: true });
+            } else if (refiner.critical) {
+                readoutLines.push({ text: t("nyquistCritical"), color: "#d97706", bold: true });
             } else {
                 readoutLines.push({ text: t("unreliable"), color: "#d97706", bold: true });
-                readoutLines.push({ text: improper ? t("improperLabel") : t("freqGainHigh"), color: "#d97706", small: true });
+                const reason = improper ? "improperLabel" : ny.truncated ? "freqGainHigh" : "nyquistUnresolved";
+                readoutLines.push({ text: t(reason), color: "#d97706", small: true });
             }
             const lineH = 13;
             const estW = (s) => { let w = 0; for (const ch of s) w += ch.charCodeAt(0) > 255 ? 11 : 6; return w; };
